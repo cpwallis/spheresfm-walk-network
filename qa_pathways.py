@@ -83,12 +83,18 @@ def plot_topdown(out_path: str | Path,
             s = r.segment
             w = 0.5 + 4.0 * (r.importance / max_imp)
             ax.plot([s.start[0], s.end[0]], [s.start[1], s.end[1]],
-                    linewidth=w, color="tab:blue", alpha=0.7)
+                    linewidth=w, color="tab:blue", alpha=0.7, zorder=8)
+            # Place P# directly at the segment midpoint so it's obvious which
+            # line each tag belongs to. High zorder + opaque box keeps it on
+            # top of W#/GT/label annotations.
             mid = 0.5 * (s.start + s.end)
-            ax.annotate(f"P{i}", (mid[0], mid[1]), fontsize=7, color="tab:blue",
+            ax.annotate(f"P{i}", (mid[0], mid[1]),
+                        fontsize=9, color="white", weight="bold",
                         ha="center", va="center",
-                        bbox=dict(boxstyle="round,pad=0.15", fc="white",
-                                  ec="tab:blue", lw=0.5, alpha=0.85))
+                        bbox=dict(boxstyle="round,pad=0.25",
+                                  fc="tab:blue", ec="white",
+                                  lw=0.8, alpha=0.95),
+                        zorder=20)
         ax.plot([], [], color="tab:blue", label=f"ranked pathways (n={len(ranked)})")
 
     if corridor_rays:

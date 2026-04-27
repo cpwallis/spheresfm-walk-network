@@ -39,6 +39,7 @@ from .gis_export import (load_gis_frame, write_lines_geojson,
 from .heading import estimate_headings
 from .pathway_builder import (RankedSegment, Segment, build_pathway_graph,
                               dedupe_segments, rank_segments)
+from .network_metrics import compute_metrics, reweight_ranked
 from .qa_pathways import plot_topdown
 from .walk_paths import (build_walked_corridors, extend_walks_by_sight,
                          snap_rays_to_walks)
@@ -105,6 +106,10 @@ def parse_args():
     p.add_argument("--dist-thresh-m", type=float, default=0.9,
                    help="Two parallel segments collapse within this perpendicular "
                         "distance. Default ~3 ft = min hallway width.")
+    p.add_argument("--max-axial-gap-m", type=float, default=6.0,
+                   help="Hard cap on along-axis gap allowed when merging two "
+                        "collinear segments. Prevents drawing a single line "
+                        "through walls between distant collinear hallways.")
     p.add_argument("--cross-dist-thresh-m", type=float, default=0.9)
     p.add_argument("--cross-angle-min-deg", type=float, default=10.0)
     p.add_argument("--node-cluster-radius", type=float, default=0.9)
@@ -144,6 +149,15 @@ def parse_args():
                    help="Disable snapping rays onto walked corridors.")
     p.add_argument("--no-walk-extend", action="store_true",
                    help="Disable extending walked corridors by sight.")
+    # Space-syntax (network) metrics.
+    p.add_argument("--no-space-syntax", action="store_true",
+                   help="Disable integration / DP-degree reweighting of "
+                        "the ranked pathway list.")
+    p.add_argument("--integration-alpha", type=float, default=1.0,
+                   help="Exponent on integration in the rank multiplier. "
+                        "0 disables it, >1 amplifies central corridors.")
+    p.add_argument("--dp-beta", type=float, default=0.5,
+                   help="Exponent on log(1+DP-degree) in rank multiplier.")
     p.add_argument("--gt-walk", action="append", default=None,
                    help="QA ground-truth walked path as 'kf_a,kf_b'. "
                         "Repeat the flag to add multiple. Drawn in magenta "
@@ -297,6 +311,7 @@ def main() -> int:
         segments,
         angle_thresh_deg=args.angle_thresh_deg,
         dist_thresh_m=args.dist_thresh_m,
+        max_axial_gap_m=args.max_axial_gap_m,
     )
     print(f"[phase5]   {len(survivors)} after dedup")
 
@@ -310,6 +325,28 @@ def main() -> int:
 
     graph = build_pathway_graph(ranked, node_cluster_radius=args.node_cluster_radius)
     print(f"[phase5]   graph: {len(graph.nodes)} nodes, {len(graph.edges)} edges")
+
+    # ------ Phase 5b: space-syntax metrics ---------------------------------
+    metrics = None
+    if not args.no_space_syntax and graph.nodes:
+        metrics = compute_metrics(graph, ranked)
+        print(f"[phase5b] integration: max={max(metrics.integration.values(), default=0):.3f} "
+              f"mean={float(np.mean(list(metrics.integration.values()) or [0])):.3f}")
+        print(f"[phase5b] dp_degree:   max={max(metrics.dp_degree.values(), default=0):.0f} "
+              f"mean={float(np.mean(list(metrics.dp_degree.values()) or [0])):.2f}")
+        print(f"[phase5b] connectivity:max={max(metrics.connectivity.values(), default=0):.0f} "
+              f"mean={float(np.mean(list(metrics.connectivity.values()) or [0])):.2f}")
+        print(f"[phase5b] intelligibility: {metrics.intelligibility:.3f}  "
+              f"({'legible' if metrics.intelligibility > 0.5 else 'low'})")
+        ranked_old = ranked
+        ranked = reweight_ranked(
+            ranked, graph, metrics,
+            integration_alpha=args.integration_alpha,
+            dp_beta=args.dp_beta,
+        )
+        if ranked and ranked_old:
+            print(f"[phase5b] reweighted. top importance: {ranked[0].importance:.3f} "
+                  f"(was {ranked_old[0].importance:.3f})")
 
     # ------ Phase 6: GIS export --------------------------------------------
     if args.gis_metadata:
@@ -374,6 +411,29 @@ def main() -> int:
             ]
             write_points_geojson(out_dir / "labels.geojson", pts_wgs, label_props)
             write_points_shapefile(out_dir / "labels.shp", pts_wgs, label_props)
+
+        # Graph nodes (with space-syntax metrics, if computed).
+        if graph.nodes:
+            node_pts_local = np.stack([nd.point for nd in graph.nodes], axis=0)
+            node_pts_wgs = gis.local_to_wgs84(node_pts_local)
+            integ_max = (max(metrics.integration.values(), default=1.0)
+                         if metrics is not None else 1.0) or 1.0
+            node_props = []
+            for nd in graph.nodes:
+                p = {"node_id": int(nd.id)}
+                if metrics is not None:
+                    integ = metrics.integration.get(nd.id, 0.0)
+                    p["integration"] = float(integ)
+                    p["integ_norm"] = float(integ / integ_max)
+                    p["dp_degree"] = float(metrics.dp_degree.get(nd.id, 0.0))
+                    p["connectivity"] = float(metrics.connectivity.get(nd.id, 0.0))
+                node_props.append(p)
+            write_points_geojson(out_dir / "nodes.geojson",
+                                 node_pts_wgs, node_props)
+            write_points_shapefile(out_dir / "nodes.shp",
+                                   node_pts_wgs, node_props)
+            print(f"[phase6]   wrote {len(node_props)} nodes "
+                  f"(metrics={'yes' if metrics is not None else 'no'})")
     else:
         print("[phase6] no --gis-metadata; skipping WGS84 export")
 
@@ -390,6 +450,12 @@ def main() -> int:
         "n_graph_nodes": len(graph.nodes),
         "n_graph_edges": len(graph.edges),
     }
+    if metrics is not None:
+        summary["intelligibility"] = metrics.intelligibility
+        summary["integration_max"] = float(max(metrics.integration.values(), default=0))
+        summary["integration_mean"] = float(np.mean(list(metrics.integration.values()) or [0]))
+        summary["dp_degree_max"] = float(max(metrics.dp_degree.values(), default=0))
+        summary["dp_degree_mean"] = float(np.mean(list(metrics.dp_degree.values()) or [0]))
     with open(out_dir / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 

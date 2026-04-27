@@ -100,6 +100,44 @@ def segments_angle_deg(s1: Segment, s2: Segment) -> float:
     return float(np.degrees(np.arccos(cos)))
 
 
+def perp_line_separation(s1: Segment, s2: Segment) -> float:
+    """Max perpendicular distance from one segment's midpoint to the other's
+    *infinite* line. Used as the "are these on the same axial line?" test.
+
+    Symmetric (max of both directions) so a long segment with an oblique
+    short stub doesn't sneak through.
+    """
+    def _perp(p: np.ndarray, line_origin: np.ndarray, line_dir: np.ndarray) -> float:
+        diff = p - line_origin
+        proj = float(diff @ line_dir) * line_dir
+        return float(np.linalg.norm(diff - proj))
+
+    mid1 = 0.5 * (s1.start + s1.end)
+    mid2 = 0.5 * (s2.start + s2.end)
+    return max(_perp(mid2, s1.start, s1.direction),
+               _perp(mid1, s2.start, s2.direction))
+
+
+def axial_gap(s1: Segment, s2: Segment) -> float:
+    """Along-axis gap between two parallel-ish segments.
+
+    Projects both segments onto ``s1``'s direction and returns the gap
+    between their 1-D extents (0 if they overlap). Lets us veto merges of
+    truly distant collinear segments that would draw a line through walls.
+    """
+    line_dir = s1.direction
+    line_origin = s1.start
+    ts = [float((p - line_origin) @ line_dir)
+          for p in (s1.start, s1.end, s2.start, s2.end)]
+    t1_lo, t1_hi = min(ts[0], ts[1]), max(ts[0], ts[1])
+    t2_lo, t2_hi = min(ts[2], ts[3]), max(ts[2], ts[3])
+    if t1_hi < t2_lo:
+        return t2_lo - t1_hi
+    if t2_hi < t1_lo:
+        return t1_lo - t2_hi
+    return 0.0
+
+
 # ---------------------------------------------------------------------------
 # Direction bucketing for cheap candidate generation
 # ---------------------------------------------------------------------------
@@ -188,10 +226,20 @@ def _merge_two(a: Segment, b: Segment) -> Segment:
 def dedupe_segments(segments: Sequence[Segment],
                     angle_thresh_deg: float = 5.0,
                     dist_thresh_m: float = 0.5,
+                    max_axial_gap_m: float = 6.0,
                     n_bins: int = 12,
                     max_iters: int = 8
                     ) -> list[Segment]:
-    """Iteratively merge parallel & close-by segments until convergence."""
+    """Iteratively merge collinear & close-by segments until convergence.
+
+    Two segments merge when:
+      * their direction angle is below ``angle_thresh_deg``,
+      * the perpendicular line-to-line separation (symmetric) is below
+        ``dist_thresh_m``, and
+      * the along-axis gap between them is at most ``max_axial_gap_m``
+        (a hard cap to prevent two distant collinear hallways from being
+        glued into one line that walks through walls).
+    """
     work = [Segment(s.start.copy(), s.end.copy(), s.confidence,
                     list(s.source_tags), s.merged_count) for s in segments]
     for _ in range(max_iters):
@@ -214,11 +262,11 @@ def dedupe_segments(segments: Sequence[Segment],
             ang = segments_angle_deg(work[i], work[j])
             if ang > angle_thresh_deg:
                 continue
-            d, _, _ = segment_segment_distance(
-                work[i].start, work[i].end,
-                work[j].start, work[j].end,
-            )
-            if d > dist_thresh_m:
+            perp = perp_line_separation(work[i], work[j])
+            if perp > dist_thresh_m:
+                continue
+            gap = axial_gap(work[i], work[j])
+            if gap > max_axial_gap_m:
                 continue
             union(i, j)
             merged_any = True
