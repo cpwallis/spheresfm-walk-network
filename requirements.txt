@@ -1,0 +1,21 @@
+numpy>=1.24
+scipy>=1.10
+pyproj>=3.6
+pyshp>=2.3
+matplotlib>=3.7
+pillow>=10.0
+tqdm>=4.65
+
+# Label OCR (one of):
+easyocr>=1.7
+# paddleocr>=2.7  # optional alternative
+
+# Monocular depth fallback (optional)
+torch>=2.1
+transformers>=4.38
+
+# Mesh raycasting backend (optional)
+# open3d>=0.18
+
+# String matching for label clustering (optional, falls back to difflib)
+python-Levenshtein>=0.23
